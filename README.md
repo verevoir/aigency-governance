@@ -48,13 +48,15 @@ use `@main` until their pin PRs land.
 - **The job** has `timeout-minutes: 20` and permissions of exactly
   `contents: read` and `checks: read`. Nothing is written to your repository.
 
-| Kind   | Name                | Required | Meaning                                                                                                                       |
-| ------ | ------------------- | -------- | ----------------------------------------------------------------------------------------------------------------------------- |
-| secret | `anthropic-api-key` | **yes**  | The key the panel calls a model with, once per lens.                                                                          |
-| secret | `governance-token`  | **yes**  | Reads the private `verevoir/aigency-guardrails` corpus. Must have `contents: read` on it. It no longer reads this repository. |
-| input  | `guardrails-ref`    | no       | Revision of `aigency-guardrails` the lenses are derived from. Default `main`.                                                 |
-| input  | `model`             | no       | Overrides the pinned judge. Blank means the reviewer's own default.                                                           |
-| input  | `governance-ref`    | no       | **Accepted but unused.** Kept so callers that still pass it keep working; it no longer selects anything.                      |
+| Kind   | Name                | Required                      | Meaning                                                                                                                       |
+| ------ | ------------------- | ----------------------------- | ----------------------------------------------------------------------------------------------------------------------------- |
+| secret | `anthropic-api-key` | **yes**                       | The key the panel calls a model with, once per lens.                                                                          |
+| secret | `governance-token`  | **yes**                       | Reads the private `verevoir/aigency-guardrails` corpus. Must have `contents: read` on it. It no longer reads this repository. |
+| input  | `guardrails-ref`    | no                            | Revision of `aigency-guardrails` the lenses are derived from. Default `main`.                                                 |
+| input  | `model`             | no                            | Overrides the pinned judge. Blank means the reviewer's own default; with `reviewer: harness`, `HARNESS_DEFAULT_MODEL`.        |
+| input  | `governance-ref`    | no                            | **Accepted but unused.** Kept so callers that still pass it keep working; it no longer selects anything.                      |
+| input  | `reviewer`          | no                            | `aigency-review` (the default) or `harness` (the candidate, on trial). Any other value fails the first step.                  |
+| secret | `harness-token`     | only with `reviewer: harness` | Reads the private `verevoir/harness` repository. Must have `contents: read` on it. Unread by the default reviewer.            |
 
 **Every caller's job must grant `contents: read` and `checks: read`**, as the
 example above does. A called workflow cannot exceed its caller's grant, and
@@ -130,6 +132,89 @@ self-review drift, not against a same-repository writer, who can already run
 workflows with the repository's secrets. Fork PRs receive no secrets. `@main` is
 deliberate here because main is the base; other callers should pin by SHA.
 
+## Trying the candidate reviewer
+
+`reviewer: harness` reviews the pull request with the candidate,
+`harness review` from `verevoir/harness`, instead of `aigency-review`. It is
+for a first trial, to compare the two; it is not yet a replacement. A caller
+that does not pass `reviewer` gets the default reviewer, exactly as before.
+
+What the job does with it:
+
+- It sets up Node 24 (the candidate requires it), removes `setup-node`'s
+  problem matchers, and fetches `verevoir/harness` at **one pinned commit**,
+  `HARNESS_COMMIT` in `review.yml`, the one place it lives, into the runner's
+  temporary directory, never into your repository's tree. The fetch uses
+  `harness-token`, given to git only for that step and not persisted. The
+  commit fetched is checked against the pin, then installed from its own
+  lockfile with `npm ci --ignore-scripts` and built with its own `npm run
+build`. Nothing from your pull request's tree is installed, built or run.
+- It runs `harness review --no-graph` (no context graph is needed or used),
+  with the same diff, checks file and practices corpus as the default
+  reviewer, the title, and the description always written to a file (an empty
+  body is an empty file). The review's name is made from the repository, the
+  pull request's number, the run's id and its attempt, so a re-run never
+  repeats one.
+- The model is named on the candidate's `anthropic` route, as
+  `HARNESS_MODEL_REASONING=anthropic:<model>`, called with
+  `anthropic-api-key`. `<model>` is the `model` input, or, when it is blank,
+  `HARNESS_DEFAULT_MODEL` in `review.yml` (the same judge the default reviewer
+  pins).
+- Its Markdown report is appended to the job summary, after a provenance
+  section naming the candidate's commit (read back from its checkout) and the
+  corpus's commit. The verdict is the report's first line, cross-checked
+  against the exit code: exit 0 with `## Review: Approved` is green; exit 10
+  with `## Review: Rejected` is "did not approve"; anything else, including a
+  missing or empty report, is "could not run". Both red outcomes add an
+  annotation, as the default reviewer's do.
+
+Permissions are unchanged (`contents: read`, `checks: read`), and nothing is
+posted to the pull request.
+
+To try it:
+
+1. Make a token that can read `verevoir/harness`: `contents: read` on that
+   repository, and nothing else is needed. A fine-grained token scoped to
+   `verevoir/harness` alone (or to it and `aigency-guardrails`) is the least
+   it can be. Do not assume your `GOVERNANCE_TOKEN` can read it: a token
+   scoped to `aigency-guardrails` cannot.
+2. Add it as a repository secret (on GitHub Free, a private repository does
+   not receive organization secrets). Any name will do; `HARNESS_TOKEN` is
+   used below.
+3. Pass `reviewer` and the secret:
+
+```yaml
+uses: verevoir/aigency-governance/.github/workflows/review.yml@<commit-sha>
+with:
+  reviewer: harness
+secrets:
+  anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+  governance-token: ${{ secrets.GOVERNANCE_TOKEN }}
+  harness-token: ${{ secrets.HARNESS_TOKEN }}
+```
+
+A blank `harness-token` with `reviewer: harness` fails the first step, naming
+it. An under-scoped one fails at "Fetch the candidate".
+
+What the candidate does **not** do that the default reviewer does, so a
+difference in verdicts during the trial may come from these:
+
+- **It is not given the changed files in full.** The default reviewer reads
+  touched files and their references under `--context-root`; the candidate has
+  no such input and judges the diff alone.
+- **It merges no findings.** The default reviewer de-duplicates findings
+  across lenses; the candidate lists each lens's findings as they came.
+- **It has no "nothing in scope" verdict.** Its verdicts are approved,
+  rejected and could not run. A change no lens has anything to say about is
+  approved, or, if a lens did not run, could not run.
+- It does not downgrade a blocking finding that quotes no practice signal; a
+  blocking finding has only to name one of its lens's practices.
+- It sets no spend limit here (`HARNESS_SPEND_LIMIT` is not set: the candidate
+  has no default weights, and made-up prices would be a wrong limit). Each
+  lens is asked at most twice.
+
+`review-pr.yml`, this repository's own review, stays on the default reviewer.
+
 ## What comes back
 
 The CLI reports one of four outcomes, and its exit code decides the check:
@@ -163,11 +248,12 @@ wrong.
 
 ### On a fork's pull request
 
-Secrets are not passed to workflows triggered from a fork, so both arrive
-blank. The run fails at the very first step in the job — "Confirm the key is
+Secrets are not passed to workflows triggered from a fork, so all of them
+arrive blank. The run fails at the very first step in the job — "Confirm the key is
 available before doing anything expensive" — which checks `anthropic-api-key`
 before any checkout or install runs. The corpus is never fetched and the
-reviewer is never installed.
+reviewer is never installed; with `reviewer: harness`, the candidate is never
+fetched.
 
 The outcome is right: the run is red, and your key is not spent reviewing a
 diff written by someone outside your repository. The message is
@@ -212,7 +298,10 @@ configured, so it always uses the billed route.
 
 ## Settings
 
-Read by the `aigency-review` CLI, not by this repository:
+With `reviewer: harness` the job sets the candidate's one required setting,
+`HARNESS_MODEL_REASONING` (see "Trying the candidate reviewer"), and none of
+the table below. Otherwise, read by the `aigency-review` CLI, not by this
+repository:
 
 | Variable                    | Default                                                                                  | Notes                                                                                                                                           |
 | --------------------------- | ---------------------------------------------------------------------------------------- | ----------------------------------------------------------------------------------------------------------------------------------------------- |

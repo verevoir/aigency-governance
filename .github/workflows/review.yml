@@ -16,6 +16,15 @@
 # under review, with --ignore-scripts, and run from there. The pull request's
 # tree is only READ: as the diff, and as files under --context-root. Nothing
 # in it is installed, built or executed.
+#
+# A caller may choose, with `reviewer: harness`, a second reviewer for a trial:
+# the candidate `harness review` from verevoir/harness, fetched at ONE pinned
+# commit (HARNESS_COMMIT below) into RUNNER_TEMP, built there from its own
+# lockfile, and run with --no-graph. Every step of that path carries
+# `if: inputs.reviewer == 'harness'`; every step of the default path that the
+# candidate does not share carries `if: inputs.reviewer == 'aigency-review'`.
+# The default is `aigency-review`, and a caller that passes nothing gets what
+# it got before. README.md, "Trying the candidate reviewer", says more.
 name: review
 
 on:
@@ -40,10 +49,21 @@ on:
         description: >-
           Override the pinned judge. Leave this alone unless you know why you
           are changing it: the same commit judged by two models is two
-          verdicts. Blank means the reviewer's own pinned default.
+          verdicts. Blank means the reviewer's own pinned default; with
+          `reviewer: harness`, blank means HARNESS_DEFAULT_MODEL below, sent on
+          the candidate's `anthropic` route.
         type: string
         required: false
         default: ''
+      reviewer:
+        description: >-
+          Which program reviews. `aigency-review` (the default) is the
+          published @verevoir/review pinned by REVIEWER_PACKAGE. `harness` is
+          the candidate, verevoir/harness at HARNESS_COMMIT, for a trial; it
+          needs the harness-token secret. Any other value fails the first step.
+        type: string
+        required: false
+        default: aigency-review
     secrets:
       anthropic-api-key:
         description: The key the panel calls with. One model call per lens.
@@ -54,10 +74,25 @@ on:
           must have contents:read on aigency-guardrails; the default
           GITHUB_TOKEN cannot do this. Required, as it always has been.
         required: true
+      harness-token:
+        description: >-
+          Only with `reviewer: harness`, and then required. Reads the private
+          verevoir/harness repository, to fetch the candidate at
+          HARNESS_COMMIT: it must have contents:read on verevoir/harness. Do not
+          assume governance-token can; it is checked by its own name. Unused
+          and unread by the default reviewer.
+        required: false
 
 env:
   # The one place the reviewer version lives.
   REVIEWER_PACKAGE: '@verevoir/review@0.3.5'
+  # The one place the candidate's commit lives (reviewer: harness only).
+  HARNESS_REPOSITORY: verevoir/harness
+  HARNESS_COMMIT: 36a4f0f43000074b5d9ca260c0e88166195c5257
+  # The candidate names no model of its own: its reasoning tier must be given
+  # one. Used when the `model` input is blank; the same judge the default
+  # reviewer pins, so a trial compares programs and not models.
+  HARNESS_DEFAULT_MODEL: claude-opus-5-5
 
 jobs:
   review:
@@ -76,6 +111,8 @@ jobs:
         env:
           ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
           GOVERNANCE_TOKEN: ${{ secrets.governance-token }}
+          REVIEWER: ${{ inputs.reviewer }}
+          HARNESS_TOKEN: ${{ secrets.harness-token }}
         run: |
           if [ -z "${ANTHROPIC_API_KEY}" ]; then
             echo "::error title=Review::ANTHROPIC_API_KEY is not available to this workflow."
@@ -87,6 +124,21 @@ jobs:
             echo "::error title=Review::governance-token is empty. Add GOVERNANCE_TOKEN as a repository secret with contents:read on verevoir/aigency-guardrails. Organization secrets are not passed to private repositories on the GitHub Free plan."
             exit 1
           fi
+          # The reviewer is one of two words, matched exactly; anything else is
+          # refused here rather than reviewed by neither.
+          case "${REVIEWER}" in
+            aigency-review) ;;
+            harness)
+              if [ -z "${HARNESS_TOKEN}" ]; then
+                echo "::error title=Review::harness-token is empty. reviewer: harness needs it: add a repository secret with contents:read on verevoir/harness and pass it as secrets.harness-token. governance-token is not used for this."
+                exit 1
+              fi
+              ;;
+            *)
+              echo "::error title=Review::The reviewer input must be aigency-review or harness."
+              exit 1
+              ;;
+          esac
 
       # fetch-depth: 0 is load-bearing: without it origin/<base> does not
       # exist and the diff step dies with "unknown revision".
@@ -124,25 +176,101 @@ jobs:
           persist-credentials: false
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: inputs.reviewer == 'aigency-review'
         with:
           node-version: 22
+
+      # The candidate's engines field requires Node 24.
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: inputs.reviewer == 'harness'
+        with:
+          node-version: 24
+
+      # Problem matchers ignore ::stop-commands::, so the owners setup-node
+      # registers at the pinned sha are removed before the candidate is built
+      # or run. Every action of the candidate's path runs above this step.
+      - name: Remove setup-node's problem matchers for the candidate
+        if: inputs.reviewer == 'harness'
+        run: |
+          echo "::remove-matcher owner=tsc::"
+          echo "::remove-matcher owner=eslint-stylish::"
+          echo "::remove-matcher owner=eslint-compact::"
+
+      # Into RUNNER_TEMP, never the workspace: actions/checkout refuses a path
+      # outside GITHUB_WORKSPACE, so this is plain git. The token reaches git
+      # only through a credential helper given in env: (GIT_CONFIG_*), which
+      # reads HARNESS_TOKEN from the environment when git asks: it is not in
+      # an argument, not in a URL and not in any config file, so nothing
+      # persists after this step. The system and global helpers are reset
+      # first (the empty value), so no other helper is asked or told.
+      - name: Fetch the candidate
+        if: inputs.reviewer == 'harness'
+        working-directory: ${{ runner.temp }}
+        env:
+          HARNESS_TOKEN: ${{ secrets.harness-token }}
+          GIT_TERMINAL_PROMPT: '0'
+          GIT_CONFIG_NOSYSTEM: '1'
+          GIT_CONFIG_COUNT: '2'
+          GIT_CONFIG_KEY_0: credential.helper
+          GIT_CONFIG_VALUE_0: ''
+          GIT_CONFIG_KEY_1: credential.helper
+          GIT_CONFIG_VALUE_1: '!f() { test "$1" = get || return 0; echo username=x-access-token; echo "password=${HARNESS_TOKEN}"; }; f'
+        run: |
+          dir="${RUNNER_TEMP}/harness"
+          git init --quiet "${dir}"
+          git -C "${dir}" remote add origin "https://github.com/${HARNESS_REPOSITORY}.git"
+          git -C "${dir}" fetch --quiet --depth 1 --no-tags origin "${HARNESS_COMMIT}"
+          git -C "${dir}" -c advice.detachedHead=false checkout --quiet --detach FETCH_HEAD
+          got="$(git -C "${dir}" rev-parse HEAD)"
+          if [ "${got}" != "${HARNESS_COMMIT}" ]; then
+            echo "::error title=Review::The candidate fetched is not HARNESS_COMMIT, so it was not built or run."
+            exit 1
+          fi
 
       # Outside the repo, no lockfile, no lifecycle scripts. Runs with cwd in
       # RUNNER_TEMP, not the PR checkout, so a PR-supplied .npmrc cannot steer
       # the registry.
+      #
+      # With reviewer: harness, the candidate fetched above is installed from
+      # its OWN lockfile (npm ci, no lifecycle scripts) and built with its own
+      # `build` script (tsc), each under --prefix in RUNNER_TEMP. Every npm
+      # command of the job stays in this one step.
       - name: Install the reviewer
         working-directory: ${{ runner.temp }}
+        env:
+          REVIEWER: ${{ inputs.reviewer }}
         run: |
-          npm install --no-save --no-package-lock --ignore-scripts \
-            --prefix "${RUNNER_TEMP}/aigency-review" "${REVIEWER_PACKAGE}"
+          if [ "${REVIEWER}" = 'harness' ]; then
+            npm ci --ignore-scripts --prefix "${RUNNER_TEMP}/harness"
+            npm run build --prefix "${RUNNER_TEMP}/harness"
+          else
+            npm install --no-save --no-package-lock --ignore-scripts \
+              --prefix "${RUNNER_TEMP}/aigency-review" "${REVIEWER_PACKAGE}"
+          fi
 
       - name: Record what is judging and against what
+        if: inputs.reviewer == 'aigency-review'
         run: |
           corpus_sha="$(git -C "${GITHUB_WORKSPACE}/.aigency-guardrails" rev-parse HEAD)"
           {
             echo "### Review provenance"
             echo ""
             echo "- Reviewer: \`${REVIEWER_PACKAGE}\`"
+            echo "- Corpus: \`verevoir/aigency-guardrails@${corpus_sha}\` (\`corpus/practices\`)"
+            echo ""
+          } >> "${GITHUB_STEP_SUMMARY}"
+
+      # The commit is read back from the checkout, not echoed from the pin, so
+      # the summary says what was built.
+      - name: Record what is judging and against what, for the candidate
+        if: inputs.reviewer == 'harness'
+        run: |
+          corpus_sha="$(git -C "${GITHUB_WORKSPACE}/.aigency-guardrails" rev-parse HEAD)"
+          harness_sha="$(git -C "${RUNNER_TEMP}/harness" rev-parse HEAD)"
+          {
+            echo "### Review provenance"
+            echo ""
+            echo "- Reviewer: \`${HARNESS_REPOSITORY}@${harness_sha}\` (\`harness review --no-graph\`, on trial)"
             echo "- Corpus: \`verevoir/aigency-guardrails@${corpus_sha}\` (\`corpus/practices\`)"
             echo ""
           } >> "${GITHUB_STEP_SUMMARY}"
@@ -185,6 +313,7 @@ jobs:
       # GITHUB_STEP_SUMMARY, so nothing re-appends it.
       - name: Review
         id: review
+        if: inputs.reviewer == 'aigency-review'
         continue-on-error: true
         # cwd outside the PR checkout; every path below is absolute.
         working-directory: ${{ runner.temp }}
@@ -211,7 +340,7 @@ jobs:
       # failure before any report existed. tee creates review.md even when the
       # CLI crashes, so "no report" means an EMPTY file (-s), not a missing one.
       - name: Note a missing report
-        if: success() || failure()
+        if: (success() || failure()) && inputs.reviewer == 'aigency-review'
         run: |
           if [ ! -s "${RUNNER_TEMP}/review.md" ]; then
             echo "The review produced no report: it failed before writing one." >> "${GITHUB_STEP_SUMMARY}"
@@ -223,12 +352,105 @@ jobs:
       # `!= 'success'`: a skipped Review has outcome '' and must not be
       # reported as "did not approve".
       - name: Take the verdict
-        if: (success() || failure()) && steps.review.outcome == 'failure'
+        if: (success() || failure()) && inputs.reviewer == 'aigency-review' && steps.review.outcome == 'failure'
         run: |
           # "Did not approve" only when the report positively says Rejected.
           # An empty or missing report, a Could not run heading, or anything
           # unrecognised is reported as could-not-run.
           if [ -s "${RUNNER_TEMP}/review.md" ] && grep -q '^## Review: Rejected' "${RUNNER_TEMP}/review.md"; then
+            echo "::error title=Review::The review did not approve. The report is in the job summary."
+          else
+            echo "::error title=Review::The review could not run — nothing was reviewed. The report says why, in the job summary."
+          fi
+          exit 1
+
+      # The candidate. continue-on-error, with the verdict taken below from the
+      # report's first line and the exit code together. Every untrusted value
+      # (title, body, PR number) reaches the shell through env: only. The
+      # description is ALWAYS written, an empty body as an empty file: the
+      # candidate requires --description. The name is unique to the attempt
+      # (repository, PR, run id, run attempt), in the candidate's name
+      # alphabet with no `/`. The candidate prints no title, description,
+      # diff, checks or model reply; its output is printed with workflow
+      # commands suspended all the same. Its Markdown report is a file, read
+      # only by the steps below.
+      - name: Review with the candidate
+        id: harness_review
+        if: inputs.reviewer == 'harness'
+        continue-on-error: true
+        # cwd outside the PR checkout; every path below is absolute.
+        working-directory: ${{ runner.temp }}
+        env:
+          ANTHROPIC_API_KEY: ${{ secrets.anthropic-api-key }}
+          MODEL_INPUT: ${{ inputs.model }}
+          PR_TITLE: ${{ github.event.pull_request.title }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+        run: |
+          printf '%s' "${PR_BODY}" > "${RUNNER_TEMP}/harness-description.md"
+          name="${GITHUB_REPOSITORY/\//:}#pr${PR_NUMBER}@run${GITHUB_RUN_ID}.${GITHUB_RUN_ATTEMPT}"
+          # 1 to 160 of the candidate's name alphabet, no `/`: 160 leaves room
+          # for `.ask1/` and a lens tag within the candidate's 195.
+          if ! [[ "${name}" =~ ^[A-Za-z0-9._:#@+-]{1,160}$ ]]; then
+            echo "::error title=Review::The review name made from this run does not fit the candidate's name rule, so the candidate was not run."
+            exit 1
+          fi
+          # The route that uses ANTHROPIC_API_KEY, named in the reasoning tier.
+          export HARNESS_MODEL_REASONING="anthropic:${MODEL_INPUT:-${HARNESS_DEFAULT_MODEL}}"
+          if ! stop_token="$(openssl rand -hex 32)" || [ -z "${stop_token}" ]; then
+            echo "::error title=Review::Could not generate a stop-commands token, so the candidate was not run."
+            exit 1
+          fi
+          echo "::stop-commands::${stop_token}"
+          status=0
+          node "${RUNNER_TEMP}/harness/dist/src/bin.js" review \
+            --no-graph \
+            --name "${name}" \
+            --title "${PR_TITLE}" \
+            --description "${RUNNER_TEMP}/harness-description.md" \
+            --checks "${RUNNER_TEMP}/checks.txt" \
+            --practices "${GITHUB_WORKSPACE}/.aigency-guardrails/corpus/practices" \
+            --report "${RUNNER_TEMP}/harness-report.json" \
+            --markdown "${RUNNER_TEMP}/harness-review.md" \
+            --diff "${RUNNER_TEMP}/review.diff" \
+            2>&1 || status=$?
+          echo "::${stop_token}::"
+          echo "${status}" > "${RUNNER_TEMP}/harness-review.exit"
+          exit "${status}"
+
+      # The summary is a file, not the log: GitHub does not read workflow
+      # commands from it. The candidate writes its Markdown with every
+      # untrusted line indented as a code block, and only its first line can
+      # read `## Review: `.
+      - name: Publish the candidate's report
+        if: (success() || failure()) && inputs.reviewer == 'harness' && (steps.harness_review.outcome == 'success' || steps.harness_review.outcome == 'failure')
+        run: |
+          if [ -s "${RUNNER_TEMP}/harness-review.md" ]; then
+            {
+              cat "${RUNNER_TEMP}/harness-review.md"
+              echo ""
+            } >> "${GITHUB_STEP_SUMMARY}"
+          else
+            echo "The review produced no report: it failed before writing one." >> "${GITHUB_STEP_SUMMARY}"
+            echo "The failing step above says why." >> "${GITHUB_STEP_SUMMARY}"
+          fi
+
+      # The report's first line is the verdict, and the exit code must agree:
+      # 0 with `## Review: Approved` is green; 10 with `## Review: Rejected` is
+      # did-not-approve; anything else, a missing or empty report included, is
+      # could-not-run. Runs on success too, since exit 0 alone is not trusted.
+      - name: Take the candidate's verdict
+        if: (success() || failure()) && inputs.reviewer == 'harness' && (steps.harness_review.outcome == 'success' || steps.harness_review.outcome == 'failure')
+        run: |
+          status="$(cat "${RUNNER_TEMP}/harness-review.exit" 2>/dev/null || true)"
+          first=''
+          if [ -s "${RUNNER_TEMP}/harness-review.md" ]; then
+            first="$(head -n 1 "${RUNNER_TEMP}/harness-review.md")"
+          fi
+          if [ "${status}" = '0' ] && [ "${first}" = '## Review: Approved' ]; then
+            echo "The candidate approved. The report is in the job summary."
+            exit 0
+          elif [ "${status}" = '10' ] && [ "${first}" = '## Review: Rejected' ]; then
             echo "::error title=Review::The review did not approve. The report is in the job summary."
           else
             echo "::error title=Review::The review could not run — nothing was reviewed. The report says why, in the job summary."
