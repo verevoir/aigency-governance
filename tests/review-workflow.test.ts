@@ -1,11 +1,16 @@
 // Pins the SHAPE of .github/workflows/review.yml: the properties that make it
 // safe to call from other repositories. Text-level on purpose (no YAML
 // dependency): it catches the regressions that matter, not every possible one.
-// A few tests of the candidate path also run a step's own shell text in bash,
-// with fixture files in a temporary folder, to hold its outcomes and not only
-// its words.
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  chmodSync,
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, expect, it } from 'vitest';
@@ -70,15 +75,28 @@ describe('review.yml shape', () => {
     expect(install).toContain('--prefix "${RUNNER_TEMP}/aigency-review"');
   });
 
-  it('has exactly one npm invocation, and it installs under --prefix', () => {
-    const npmBodies = runBodies(text).filter((b) => /\bnpm\b/.test(b));
-    expect(npmBodies).toHaveLength(1);
-    expect(npmBodies[0]).toContain('--prefix');
+  it('has exactly one npm step for each reviewer, and each installs under --prefix', () => {
+    const npmSteps = text
+      .split(/\n {6}- /)
+      .slice(1)
+      .filter((s) => runBodies(s).some((b) => /\bnpm\b/.test(b)));
+    expect(npmSteps).toHaveLength(2);
+    expect(
+      npmSteps.filter((s) => s.includes("if: inputs.reviewer == 'aigency-review'\n")),
+    ).toHaveLength(1);
+    expect(npmSteps.filter((s) => s.includes("if: inputs.reviewer == 'harness'\n"))).toHaveLength(
+      1,
+    );
+    for (const step of npmSteps) expect(runBodies(step)[0]).toContain('--prefix');
   });
 
   it('runs the install and the reviewer with cwd outside the PR checkout', () => {
     const steps = text.split(/\n {6}- /).slice(1);
-    for (const marker of ['npm install', 'aigency-review/node_modules/.bin/aigency-review']) {
+    for (const marker of [
+      'npm install',
+      'npm ci',
+      'aigency-review/node_modules/.bin/aigency-review',
+    ]) {
       const step = steps.find((s) => s.includes(marker));
       expect(step, marker).toBeDefined();
       expect(step).toMatch(/\n {8}working-directory: \$\{\{ runner\.temp \}\}\n/);
@@ -353,7 +371,7 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     expect(script.indexOf('GOVERNANCE_TOKEN}')).toBeLessThan(script.indexOf('case '));
   });
 
-  it('runs the reviewer-choice logic of the first step as the README says', () => {
+  describe('the first step: which reviewer, and its token', () => {
     const script = scriptOf(
       stepNamed('Confirm the key is available before doing anything expensive'),
     );
@@ -367,20 +385,39 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
         },
         encoding: 'utf8',
       });
-    expect(run({ REVIEWER: 'aigency-review' }).status).toBe(0);
-    expect(run({ REVIEWER: 'aigency-review', HARNESS_TOKEN: '' }).status).toBe(0);
-    expect(run({ REVIEWER: 'harness', HARNESS_TOKEN: 'h' }).status).toBe(0);
-    const noToken = run({ REVIEWER: 'harness', HARNESS_TOKEN: '' });
-    expect(noToken.status).toBe(1);
-    expect(noToken.stdout).toContain('harness-token is empty');
-    for (const bad of ['', 'Harness', 'harness ', 'aigency', 'both']) {
-      const r = run({ REVIEWER: bad, HARNESS_TOKEN: 'h' });
-      expect(r.status, JSON.stringify(bad)).toBe(1);
-      expect(r.stdout).toContain('must be aigency-review or harness');
-    }
-    // Never prints the token.
-    expect(run({ REVIEWER: 'harness', HARNESS_TOKEN: 'SECRET-VALUE' }).stdout).not.toContain(
-      'SECRET-VALUE',
+
+    it.each([
+      ['with no harness-token', ''],
+      ['with a harness-token', 'h'],
+    ])('accepts the default reviewer, aigency-review, %s', (_, token) => {
+      expect(run({ REVIEWER: 'aigency-review', HARNESS_TOKEN: token }).status).toBe(0);
+    });
+
+    it('accepts harness when harness-token is set', () => {
+      expect(run({ REVIEWER: 'harness', HARNESS_TOKEN: 'h' }).status).toBe(0);
+    });
+
+    it('refuses harness when harness-token is empty, naming the secret', () => {
+      const r = run({ REVIEWER: 'harness', HARNESS_TOKEN: '' });
+      expect(r.status).toBe(1);
+      expect(r.stdout).toContain('harness-token is empty');
+    });
+
+    it.each(['', 'Harness', 'harness ', 'aigency', 'both'])(
+      'refuses the reviewer value %j, naming the two it accepts',
+      (bad) => {
+        const r = run({ REVIEWER: bad, HARNESS_TOKEN: 'h' });
+        expect(r.status).toBe(1);
+        expect(r.stdout).toContain('must be aigency-review or harness');
+      },
+    );
+
+    it.each(['harness', 'aigency-review', 'both'])(
+      'never prints harness-token (reviewer %j)',
+      (reviewer) => {
+        const r = run({ REVIEWER: reviewer, HARNESS_TOKEN: 'SECRET-VALUE' });
+        expect(r.stdout + r.stderr).not.toContain('SECRET-VALUE');
+      },
     );
   });
 
@@ -405,6 +442,7 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
       expect(['aigency-review', 'harness']).toContain(c[2]);
     }
     for (const name of [
+      'Install the reviewer',
       'Record what is judging and against what',
       'Review',
       'Note a missing report',
@@ -415,6 +453,7 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     for (const name of [
       "Remove setup-node's problem matchers for the candidate",
       'Fetch the candidate',
+      'Install the candidate',
       'Record what is judging and against what, for the candidate',
       'Review with the candidate',
       "Publish the candidate's report",
@@ -433,7 +472,6 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
       'Work out what changed',
       'Fetch the practices corpus',
       'Collect the other checks',
-      'Install the reviewer',
     ]) {
       expect(stepNamed(name), name).not.toContain('inputs.reviewer ==');
     }
@@ -455,7 +493,7 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     }
     for (const name of [
       'Fetch the candidate',
-      'Install the reviewer',
+      'Install the candidate',
       'Review with the candidate',
     ]) {
       expect(steps.indexOf(stepNamed(name)), name).toBeGreaterThan(remove);
@@ -494,19 +532,25 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     expect(text).not.toMatch(/(GITHUB_WORKSPACE|github\.workspace)[^\n]*harness/);
   });
 
-  it('keeps every npm command in the install step, each under --prefix in RUNNER_TEMP; the candidate from its own lockfile', () => {
-    const install = scriptOf(stepNamed('Install the reviewer'));
-    const npmLines = install.split('\n').filter((l) => /\bnpm\b/.test(l));
-    expect(npmLines).toHaveLength(3);
-    // A continued line's --prefix is on its next line.
-    const joined = install.replace(/\\\n\s*/g, ' ');
-    for (const l of joined.split('\n').filter((x) => /\bnpm\b/.test(x))) {
-      expect(l).toMatch(/--prefix "\$\{RUNNER_TEMP\}\//);
-    }
-    expect(joined).toContain('npm ci --ignore-scripts --prefix "${RUNNER_TEMP}/harness"');
-    expect(joined).toContain('npm run build --prefix "${RUNNER_TEMP}/harness"');
-    expect(install).toMatch(
-      /if \[ "\$\{REVIEWER\}" = 'harness' \]; then\n\s+npm ci[\s\S]*\n\s+else\n\s+npm install --no-save/,
+  it('installs the candidate from its own lockfile and builds it, each under --prefix in RUNNER_TEMP', () => {
+    const step = stepNamed('Install the candidate');
+    expect(step).toMatch(/\n {8}working-directory: \$\{\{ runner\.temp \}\}\n/);
+    expect(
+      scriptOf(step)
+        .trim()
+        .split('\n')
+        .map((l) => l.trim()),
+    ).toEqual([
+      'npm ci --ignore-scripts --prefix "${RUNNER_TEMP}/harness"',
+      'npm run build --prefix "${RUNNER_TEMP}/harness"',
+    ]);
+  });
+
+  it('runs the default install with no branch on the reviewer', () => {
+    const script = scriptOf(stepNamed('Install the reviewer'));
+    expect(script).not.toContain('REVIEWER}');
+    expect(script.replace(/\s*\\\n\s*/g, ' ').trim()).toBe(
+      'npm install --no-save --no-package-lock --ignore-scripts --prefix "${RUNNER_TEMP}/aigency-review" "${REVIEWER_PACKAGE}"',
     );
   });
 
@@ -577,6 +621,18 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     }
   });
 
+  // The candidate takes 195 characters of a conversation name, and each lens's is
+  // `<name>.ask1/<lens>`; 29 is kept for the lens tag (the longest today is 13).
+  const NAME_MAX = 195 - '.ask1/'.length - 29;
+
+  it("caps the review name at 160, the candidate's 195 less `.ask1/` and 29 for a lens tag", () => {
+    expect(NAME_MAX).toBe(160);
+    expect(NAME_MAX + '.ask1/'.length + 'failure-modes'.length).toBeLessThanOrEqual(195);
+    const script = scriptOf(stepNamed('Review with the candidate'));
+    expect(script).toContain(`[[ "\${name}" =~ ^[A-Za-z0-9._:#@+-]{1,${NAME_MAX}}$ ]]`);
+    expect(stepNamed('Review with the candidate')).toContain("the candidate's 195");
+  });
+
   it('makes a review name from repository, PR, run id and attempt that fits the candidate rule and is new per attempt', () => {
     const script = scriptOf(stepNamed('Review with the candidate'));
     const nameLine = script
@@ -586,7 +642,6 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     for (const v of ['GITHUB_REPOSITORY', 'PR_NUMBER', 'GITHUB_RUN_ID', 'GITHUB_RUN_ATTEMPT']) {
       expect(nameLine, v).toContain(`\${${v}`);
     }
-    expect(script).toContain('[[ "${name}" =~ ^[A-Za-z0-9._:#@+-]{1,160}$ ]]');
     const nameOf = (attempt: string) =>
       spawnSync('bash', ['-e', '-c', `${nameLine}; printf '%s' "$name"`], {
         env: {
@@ -599,8 +654,8 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
         encoding: 'utf8',
       }).stdout;
     const first = nameOf('1');
-    // The candidate's alphabet, no `/`, 1 to 190.
-    expect(first).toMatch(/^[A-Za-z0-9._:#@+-]{1,190}$/);
+    // The candidate's alphabet, no `/`, 1 to NAME_MAX.
+    expect(first).toMatch(new RegExp(`^[A-Za-z0-9._:#@+-]{1,${NAME_MAX}}$`));
     expect(first).not.toContain('/');
     expect(nameOf('2')).not.toBe(first);
   });
@@ -627,6 +682,29 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     }
   });
 
+  it('says in the job summary, and not the log, that there is no report when the candidate wrote none', () => {
+    const script = scriptOf(stepNamed("Publish the candidate's report"));
+    const dir = mkdtempSync(join(tmpdir(), 'review-yml-'));
+    try {
+      const summary = join(dir, 'summary.md');
+      for (const report of [null, '']) {
+        rmSync(summary, { force: true });
+        if (report !== null) writeFileSync(join(dir, 'harness-review.md'), report);
+        const r = spawnSync('bash', ['-e', '-c', script], {
+          env: { PATH: process.env['PATH'] ?? '', RUNNER_TEMP: dir, GITHUB_STEP_SUMMARY: summary },
+          encoding: 'utf8',
+        });
+        expect(r.status, JSON.stringify(report)).toBe(0);
+        expect(r.stdout).toBe('');
+        expect(readFileSync(summary, 'utf8')).toBe(
+          'The review produced no report: it failed before writing one.\nThe failing step above says why.\n',
+        );
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it('records the candidate commit read back from its checkout, and the corpus commit', () => {
     const script = scriptOf(
       stepNamed('Record what is judging and against what, for the candidate'),
@@ -642,21 +720,24 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
 
   describe("Take the candidate's verdict: approved, rejected, could not run", () => {
     const script = scriptOf(stepNamed("Take the candidate's verdict"));
+    const verdictIn = (dir: string) => {
+      const r = spawnSync('bash', ['-e', '-c', script], {
+        env: { PATH: process.env['PATH'] ?? '', RUNNER_TEMP: dir },
+        encoding: 'utf8',
+      });
+      const said = r.stdout.includes('did not approve')
+        ? 'rejected'
+        : r.stdout.includes('could not run')
+          ? 'could-not-run'
+          : 'approved';
+      return { status: r.status, said, stdout: r.stdout };
+    };
     const verdict = (exit: string | null, report: string | null) => {
       const dir = mkdtempSync(join(tmpdir(), 'review-yml-'));
       try {
         if (exit !== null) writeFileSync(join(dir, 'harness-review.exit'), `${exit}\n`);
         if (report !== null) writeFileSync(join(dir, 'harness-review.md'), report);
-        const r = spawnSync('bash', ['-e', '-c', script], {
-          env: { PATH: process.env['PATH'] ?? '', RUNNER_TEMP: dir },
-          encoding: 'utf8',
-        });
-        const said = r.stdout.includes('did not approve')
-          ? 'rejected'
-          : r.stdout.includes('could not run')
-            ? 'could-not-run'
-            : 'approved';
-        return { status: r.status, said };
+        return verdictIn(dir);
       } finally {
         rmSync(dir, { recursive: true, force: true });
       }
@@ -665,51 +746,187 @@ describe('review.yml: the candidate reviewer (reviewer: harness)', () => {
     it("runs whatever the review step's outcome, since exit 0 alone is not trusted", () => {
       const step = stepNamed("Take the candidate's verdict");
       expect(step).toContain(
-        "steps.harness_review.outcome == 'success' || steps.harness_review.outcome == 'failure'",
+        "steps.harness_review.outcome != '' && steps.harness_review.outcome != 'skipped'",
       );
     });
 
     it('is green only for exit 0 with an Approved first line', () => {
-      expect(verdict('0', '## Review: Approved\n\nbody\n')).toEqual({
+      expect(verdict('0', '## Review: Approved\n\nbody\n')).toMatchObject({
         status: 0,
         said: 'approved',
       });
     });
 
     it('is did-not-approve only for exit 10 with a Rejected first line', () => {
-      expect(verdict('10', '## Review: Rejected\n\nbody\n')).toEqual({
+      expect(verdict('10', '## Review: Rejected\n\nbody\n')).toMatchObject({
         status: 1,
         said: 'rejected',
       });
     });
 
-    it('is could-not-run for everything else', () => {
-      const cases: [string | null, string | null][] = [
-        ['11', '## Review: Could not run\n'],
-        ['0', '## Review: Rejected\n'],
-        ['10', '## Review: Approved\n'],
-        ['0', '## Review: Could not run\n'],
-        ['0', ''],
-        ['0', null],
-        ['10', ''],
-        ['10', null],
-        [null, '## Review: Approved\n'],
+    const NO_EXIT = 'recorded no exit code';
+    const NO_REPORT = 'wrote no report';
+    const SAYS_WHY = 'The report says why, in the job summary.';
+    const DISAGREE = 'disagree, so neither is taken';
+    it.each<[string | null, string | null, string]>([
+      ['11', '## Review: Could not run\n', SAYS_WHY],
+      ['0', '## Review: Rejected\n', DISAGREE],
+      ['10', '## Review: Approved\n', DISAGREE],
+      ['0', '## Review: Could not run\n', DISAGREE],
+      ['0', '', `exited 0 and ${NO_REPORT}`],
+      ['0', null, `exited 0 and ${NO_REPORT}`],
+      ['10', '', `exited 10 and ${NO_REPORT}`],
+      ['10', null, `exited 10 and ${NO_REPORT}`],
+      [null, '## Review: Approved\n', NO_EXIT],
+      [null, null, NO_EXIT],
+      ['3', '## Review: Rejected\n', DISAGREE],
+      ['64', null, `exited 64 and ${NO_REPORT}`],
+      ['70', null, `exited 70 and ${NO_REPORT}`],
+      ['10', 'preamble\n## Review: Rejected\n', DISAGREE],
+      ['0', ' ## Review: Approved\n', DISAGREE],
+      ['0', '## Review: Approved and more\n', DISAGREE],
+      ['', '## Review: Approved\n', NO_EXIT],
+    ])('is could-not-run for exit %j with report %j, and says so as: %s', (exit, report, why) => {
+      const v = verdict(exit, report);
+      expect(v).toMatchObject({ status: 1, said: 'could-not-run' });
+      expect(v.stdout).toContain(why);
+    });
+
+    it('points to the report only when there is one', () => {
+      for (const [exit, report] of [
         [null, null],
-        ['3', '## Review: Rejected\n'],
         ['64', null],
-        ['70', null],
-        ['10', 'preamble\n## Review: Rejected\n'],
-        ['0', ' ## Review: Approved\n'],
-        ['0', '## Review: Approved and more\n'],
-        ['', '## Review: Approved\n'],
-      ];
-      for (const [exit, report] of cases) {
-        expect(verdict(exit, report), JSON.stringify([exit, report])).toEqual({
-          status: 1,
-          said: 'could-not-run',
-        });
+        ['0', ''],
+      ] as const) {
+        expect(verdict(exit, report).stdout, JSON.stringify([exit, report])).not.toContain(
+          'report says why',
+        );
       }
     });
+  });
+
+  describe('Review with the candidate, run with a stand-in for node', () => {
+    const step = stepNamed('Review with the candidate');
+    const script = scriptOf(step);
+    /** A folder with a fake `node` (and, if given, a fake `openssl`) first on PATH. */
+    const runReview = (
+      opts: { exit?: number; report?: string; repository?: string; openssl?: string } = {},
+    ) => {
+      const dir = mkdtempSync(join(tmpdir(), 'review-yml-'));
+      const bin = join(dir, 'bin');
+      mkdirSync(bin);
+      // Writes the --markdown file, prints a last line with NO newline, and exits as told.
+      writeFileSync(
+        join(bin, 'node'),
+        `#!/bin/bash
+touch "$RUNNER_TEMP/node-ran"
+while [ $# -gt 0 ]; do
+  if [ "$1" = --markdown ] && [ -n "$STUB_REPORT" ]; then printf '%s' "$STUB_REPORT" > "$2"; fi
+  shift
+done
+printf 'candidate output with no newline'
+exit "$STUB_EXIT"
+`,
+      );
+      chmodSync(join(bin, 'node'), 0o755);
+      if (opts.openssl !== undefined) {
+        writeFileSync(join(bin, 'openssl'), `#!/bin/bash\n${opts.openssl}\n`);
+        chmodSync(join(bin, 'openssl'), 0o755);
+      }
+      const r = spawnSync('bash', ['-e', '-c', script], {
+        env: {
+          PATH: `${bin}:${process.env['PATH'] ?? ''}`,
+          RUNNER_TEMP: dir,
+          GITHUB_WORKSPACE: join(dir, 'ws'),
+          GITHUB_REPOSITORY: opts.repository ?? 'an-org/a-repo',
+          GITHUB_RUN_ID: '12345678901',
+          GITHUB_RUN_ATTEMPT: '1',
+          PR_NUMBER: '35',
+          PR_TITLE: 't',
+          PR_BODY: 'b',
+          MODEL_INPUT: '',
+          HARNESS_DEFAULT_MODEL: 'm',
+          STUB_EXIT: String(opts.exit ?? 0),
+          STUB_REPORT: opts.report ?? '',
+        },
+        encoding: 'utf8',
+      });
+      return { r, dir, nodeRan: existsSync(join(dir, 'node-ran')) };
+    };
+
+    it("has a step timeout below the job's, so the publish and verdict steps still run", () => {
+      const m = /\n {8}timeout-minutes: (\d+)\n/.exec(step);
+      expect(m).not.toBeNull();
+      expect(Number(m?.[1])).toBeLessThan(20);
+    });
+
+    it('refuses a review name that breaks the name rule, before the candidate runs', () => {
+      const { r, dir, nodeRan } = runReview({ repository: `an-org/${'a'.repeat(160)}` });
+      try {
+        expect(r.status).toBe(1);
+        expect(r.stdout).toContain("does not fit the candidate's name rule");
+        expect(nodeRan).toBe(false);
+        expect(existsSync(join(dir, 'harness-review.exit'))).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.each([
+      ['fails', 'exit 1'],
+      ['prints nothing', 'exit 0'],
+    ])('refuses to run the candidate when openssl %s, so there is no stop token', (_, body) => {
+      const { r, dir, nodeRan } = runReview({ openssl: body });
+      try {
+        expect(r.status).toBe(1);
+        expect(r.stdout).toContain('Could not generate a stop-commands token');
+        expect(r.stdout).not.toContain('::stop-commands::');
+        expect(nodeRan).toBe(false);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it('starts the resume line on a line of its own, whatever the candidate printed last', () => {
+      const { r, dir, nodeRan } = runReview();
+      try {
+        expect(nodeRan).toBe(true);
+        const token = /^::stop-commands::([0-9a-f]{64})$/m.exec(r.stdout)?.[1];
+        expect(token).toBeDefined();
+        expect(r.stdout.split('\n')).toContain(`::${token}::`);
+      } finally {
+        rmSync(dir, { recursive: true, force: true });
+      }
+    });
+
+    it.each<[number, string, string]>([
+      [0, 'approved', '## Review: Approved\n'],
+      [10, 'rejected', '## Review: Rejected\n'],
+      [11, 'could-not-run', '## Review: Could not run\n'],
+      [3, 'could-not-run', ''],
+    ])(
+      'hands the candidate exit %j to the verdict step, which, with the report, says %s',
+      (exit, said, report) => {
+        const { r, dir } = runReview({ exit, report });
+        try {
+          expect(r.status).toBe(exit);
+          expect(readFileSync(join(dir, 'harness-review.exit'), 'utf8')).toBe(`${exit}\n`);
+          const verdictScript = scriptOf(stepNamed("Take the candidate's verdict"));
+          const v = spawnSync('bash', ['-e', '-c', verdictScript], {
+            env: { PATH: process.env['PATH'] ?? '', RUNNER_TEMP: dir },
+            encoding: 'utf8',
+          });
+          const got = v.stdout.includes('did not approve')
+            ? 'rejected'
+            : v.stdout.includes('could not run')
+              ? 'could-not-run'
+              : 'approved';
+          expect(got).toBe(said);
+        } finally {
+          rmSync(dir, { recursive: true, force: true });
+        }
+      },
+    );
   });
 });
 
